@@ -5,13 +5,14 @@
 #include "SSD1322_GFX.h"
 #include "SSD1322_HW_Driver.h"
 
-// wrapper class of individual classes
 class SSD1322
 {
 public:
-    SSD1322(int OLED_CS_PIN, int OLED_DC_PIN, int OLED_HEIGHT_SIZE, int OLED_WIDTH_SIZE, int OLED_RESET_PIN = -1);
+    SSD1322(const SSD1322_PinConfig &pin_config, int OLED_HEIGHT_SIZE, int OLED_WIDTH_SIZE);
 
-    // individual instances
+    bool init();
+    void cleanup();
+
     SSD1322_HW_DRIVER driver;
     SSD1322_API api;
     SSD1322_GFX gfx;

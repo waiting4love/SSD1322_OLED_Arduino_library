@@ -1,141 +1,214 @@
-/**
- ****************************************************************************************
- *
- * \file SSD1322_HW_Driver.c
- *
- * \brief Hardware dependent functions for SSD1322 OLED display.
- *
- * This file contains functions that rely on hardware of used MCU. In this example functions
- * are filled with STM32F411RE hardware implementation. To use this library on any other MCU
- * you just have to provide its hardware implementations of functions from this file and higher
- * level functions should work without modification.
- *
- * Copyright (C) 2020 Wojciech Klimek
- * MIT license:
- * https://github.com/wjklimek1/SSD1322_OLED_library
- *
- ****************************************************************************************
- */
-
 #include "SSD1322_HW_Driver.h"
 
-//====================== Constructor ========================//
-SSD1322_HW_DRIVER::SSD1322_HW_DRIVER(int OLED_CS_PIN, int OLED_DC_PIN, int OLED_RESET_PIN)
-	: OLED_CS(OLED_CS_PIN), OLED_DC(OLED_DC_PIN), OLED_RESET(OLED_RESET_PIN) {}
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <linux/spi/spidev.h>
+#include <gpiod.h>
+#include <cstring>
+#include <cstdio>
 
-//====================== CS pin low ========================//
-/**
- *  @brief Drives CS (Chip Select) pin of SPI interface low.
- *
- *  CS pin may be also signed as "SS" or "NSS"
- */
+SSD1322_HW_DRIVER::SSD1322_HW_DRIVER(const SSD1322_PinConfig &config)
+    : _config(config) {}
+
+SSD1322_HW_DRIVER::~SSD1322_HW_DRIVER()
+{
+    cleanup();
+}
+
+bool SSD1322_HW_DRIVER::init()
+{
+    _spi_fd = open(_config.spi_device, O_RDWR);
+    if (_spi_fd < 0)
+    {
+        perror("Failed to open SPI device");
+        return false;
+    }
+
+    uint8_t mode = SPI_MODE_0;
+    uint8_t bits = 8;
+    if (ioctl(_spi_fd, SPI_IOC_WR_MODE, &mode) < 0)
+    {
+        perror("SPI set mode failed");
+        return false;
+    }
+    if (ioctl(_spi_fd, SPI_IOC_WR_BITS_PER_WORD, &bits) < 0)
+    {
+        perror("SPI set bits per word failed");
+        return false;
+    }
+    if (ioctl(_spi_fd, SPI_IOC_WR_MAX_SPEED_HZ, &_config.spi_speed_hz) < 0)
+    {
+        perror("SPI set speed failed");
+        return false;
+    }
+
+    _gpio_chip = gpiod_chip_open(_config.gpio_chip);
+    if (!_gpio_chip)
+    {
+        perror("Failed to open GPIO chip");
+        return false;
+    }
+
+    struct gpiod_request_config *req_cfg = gpiod_request_config_new();
+    struct gpiod_line_config *line_cfg = gpiod_line_config_new();
+    struct gpiod_line_settings *settings = gpiod_line_settings_new();
+
+    gpiod_line_settings_set_direction(settings, GPIOD_LINE_DIRECTION_OUTPUT);
+    gpiod_line_settings_set_output_value(settings, GPIOD_LINE_VALUE_ACTIVE);
+
+    unsigned int offsets[3];
+    unsigned int num_pins = 0;
+
+    offsets[num_pins++] = _config.dc_pin;
+    if (_config.reset_pin >= 0)
+    {
+        offsets[num_pins++] = static_cast<unsigned int>(_config.reset_pin);
+    }
+    if (_config.cs_pin >= 0)
+    {
+        offsets[num_pins++] = static_cast<unsigned int>(_config.cs_pin);
+    }
+
+    if (gpiod_line_config_add_line_settings(line_cfg, offsets, num_pins, settings) < 0)
+    {
+        perror("Failed to add GPIO line settings");
+        gpiod_line_settings_free(settings);
+        gpiod_line_config_free(line_cfg);
+        gpiod_request_config_free(req_cfg);
+        return false;
+    }
+
+    _gpio_req = gpiod_chip_request_lines(_gpio_chip, req_cfg, line_cfg);
+    if (!_gpio_req)
+    {
+        perror("Failed to request GPIO lines");
+        gpiod_line_settings_free(settings);
+        gpiod_line_config_free(line_cfg);
+        gpiod_request_config_free(req_cfg);
+        return false;
+    }
+
+    gpiod_line_settings_free(settings);
+    gpiod_line_config_free(line_cfg);
+    gpiod_request_config_free(req_cfg);
+
+    return true;
+}
+
+void SSD1322_HW_DRIVER::cleanup()
+{
+    if (_spi_fd >= 0)
+    {
+        close(_spi_fd);
+        _spi_fd = -1;
+    }
+    if (_gpio_req)
+    {
+        gpiod_line_request_release(_gpio_req);
+        _gpio_req = nullptr;
+    }
+    if (_gpio_chip)
+    {
+        gpiod_chip_close(_gpio_chip);
+        _gpio_chip = nullptr;
+    }
+}
+
+void SSD1322_HW_DRIVER::_gpio_set(unsigned int offset, int value)
+{
+    gpiod_line_request_set_value(_gpio_req, offset,
+                                 value ? GPIOD_LINE_VALUE_ACTIVE : GPIOD_LINE_VALUE_INACTIVE);
+}
+
 void SSD1322_HW_DRIVER::SSD1322_HW_drive_CS_low()
 {
-	digitalWrite(OLED_CS, LOW);
+    if (_config.cs_pin >= 0)
+    {
+        _gpio_set(static_cast<unsigned int>(_config.cs_pin), 0);
+    }
 }
 
-//====================== CS pin high ========================//
-/**
- *  @brief Drives CS (Chip Select) pin of SPI interface high.
- *
- *  CS pin may be also signed as "SS" or "NSS"
- */
 void SSD1322_HW_DRIVER::SSD1322_HW_drive_CS_high()
 {
-	digitalWrite(OLED_CS, HIGH);
+    if (_config.cs_pin >= 0)
+    {
+        _gpio_set(static_cast<unsigned int>(_config.cs_pin), 1);
+    }
 }
 
-//====================== DC pin low ========================//
-/**
- *  @brief Drives DC (Data/Command) pin of OLED driver low.
- *
- *  High state is for data and low state is for command.
- */
 void SSD1322_HW_DRIVER::SSD1322_HW_drive_DC_low()
 {
-	digitalWrite(OLED_DC, LOW);
+    _gpio_set(_config.dc_pin, 0);
 }
 
-//====================== DC pin high ========================//
-/**
- *  @brief Drives DC (Data/Command) pin of of OLED driver high.
- *
- *  High state is for data and low state is for command.
- */
 void SSD1322_HW_DRIVER::SSD1322_HW_drive_DC_high()
 {
-	digitalWrite(OLED_DC, HIGH);
+    _gpio_set(_config.dc_pin, 1);
 }
 
-//====================== RESET pin low ========================//
-/**
- *  @brief Drives RESET pin of of OLED driver low.
- *
- *  Logic low on RESET resets OLED driver.
- */
 void SSD1322_HW_DRIVER::SSD1322_HW_drive_RESET_low()
 {
-	if (OLED_RESET != -1)
-	{
-		digitalWrite(OLED_RESET, LOW);
-	}
+    if (_config.reset_pin >= 0)
+    {
+        _gpio_set(static_cast<unsigned int>(_config.reset_pin), 0);
+    }
 }
 
-//====================== RESET pin high ========================//
-/**
- *  @brief Drives RESET pin of of OLED driver high.
- *
- *  Logic low on RESET resets OLED driver.
- */
 void SSD1322_HW_DRIVER::SSD1322_HW_drive_RESET_high()
 {
-	if (OLED_RESET != -1)
-	{
-		digitalWrite(OLED_RESET, HIGH);
-	}
+    if (_config.reset_pin >= 0)
+    {
+        _gpio_set(static_cast<unsigned int>(_config.reset_pin), 1);
+    }
 }
 
-//====================== Send single SPI byte ========================//
-/**
- *  @brief Transmits single byte through SPI interface.
- *
- *  @param[in] byte_to_transmit byte that will be transmitted through SPI interface
- */
 void SSD1322_HW_DRIVER::SSD1322_HW_SPI_send_byte(uint8_t byte_to_transmit)
 {
-	SPI.beginTransaction(SPISettings(8000000, MSBFIRST, SPI_MODE0));
-	SPI.transfer(byte_to_transmit);
-	SPI.endTransaction();
+    struct spi_ioc_transfer tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.tx_buf = reinterpret_cast<unsigned long>(&byte_to_transmit);
+    tr.len = 1;
+    tr.speed_hz = _config.spi_speed_hz;
+    tr.bits_per_word = 8;
+
+    if (ioctl(_spi_fd, SPI_IOC_MESSAGE(1), &tr) < 0)
+    {
+        perror("SPI write byte failed");
+    }
 }
 
-//====================== Send array of SPI bytes ========================//
-/**
- *  @brief Transmits array of bytes through SPI interface.
- *
- *  @param[in] array_to_transmit array of bytes that will be transmitted through SPI interface
- *  @param[in] array_size amount of bytes to transmit
- */
 void SSD1322_HW_DRIVER::SSD1322_HW_SPI_send_array(uint8_t *array_to_transmit, uint32_t array_size)
 {
-	SPI.beginTransaction(SPISettings(8000000, MSBFIRST, SPI_MODE0));
-	for (uint32_t i = 0; i < array_size; i++)
-	{
-		SPI.transfer(array_to_transmit[i]);
-	}
-	SPI.endTransaction();
+    const uint32_t CHUNK_SIZE = 4092;
+    uint32_t offset = 0;
+
+    while (offset < array_size)
+    {
+        uint32_t chunk_len = array_size - offset;
+        if (chunk_len > CHUNK_SIZE)
+        {
+            chunk_len = CHUNK_SIZE;
+        }
+
+        struct spi_ioc_transfer tr;
+        memset(&tr, 0, sizeof(tr));
+        tr.tx_buf = reinterpret_cast<unsigned long>(array_to_transmit + offset);
+        tr.len = chunk_len;
+        tr.speed_hz = _config.spi_speed_hz;
+        tr.bits_per_word = 8;
+
+        if (ioctl(_spi_fd, SPI_IOC_MESSAGE(1), &tr) < 0)
+        {
+            perror("SPI bulk write chunk failed");
+            return;
+        }
+
+        offset += chunk_len;
+    }
 }
 
-//====================== Milliseconds delay ========================//
-/**
- *  @brief Wait for x milliseconds.
- *
- *  NOTE: This function is only used in initialization sequence to pull reset down and high
- *  and later to wait for Vdd stabilization. It takes time ONLY on startup (around 200ms)
- *  and is NOT USED during normal operation.
- *
- *  @param[in] milliseconds time to wait
- */
 void SSD1322_HW_DRIVER::SSD1322_HW_msDelay(uint32_t milliseconds)
 {
-	delay(milliseconds);
+    usleep(milliseconds * 1000);
 }
